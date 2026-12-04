@@ -241,14 +241,14 @@ def _activate_window():
     except Exception:
         pass
 
-# def _xdotool_click(x: int, y: int):
-#     _activate_window()
-#     try:
-#         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-#         time.sleep(0.15)
-#         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-#     except Exception:
-#         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+def _xdotool_click(x: int, y: int):
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
 def handle_turnstile(sb) -> bool:
@@ -360,6 +360,12 @@ def login(sb) -> bool:
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
+
+    # 登录页也可能有 ALTCHA（2026-12-04 起服务器报 error=captcha），先解掉再提交
+    if not _solve_altcha(sb):
+        print("❌ 登录界面的 ALTCHA 验证失败")
+        sb.save_screenshot("login_altcha_fail.png")
+        return False
 
     print("🖱️ 敲击回车提交表单...")
     sb.press_keys('input[name="password"]', '\n')
@@ -494,103 +500,141 @@ def _open_renew_modal(sb) -> bool:
         return False
 
 
-# def _solve_altcha(sb) -> bool:
-#     """处理 ALTCHA 人机验证"""
-#     print("\n🔐 处理 ALTCHA 人机验证...")
-#     time.sleep(2)
-#
-#     # 先检查是否已自动通过
-#     if sb.execute_script(_ALTCHA_SOLVED_JS):
-#         print("✅ ALTCHA 已自动通过")
-#         return True
-#
-#     # 展开模态框内 iframe 并获取坐标
-#     coords = None
-#     try:
-#         coords = sb.execute_script(_ALTCHA_EXPAND_JS)
-#     except Exception:
-#         pass
-#
-#     if coords:
-#         print(f"  📍 找到模态框内 iframe 坐标: ({coords['cx']}, {coords['cy']})")
-#
-#     # 最多尝试 3 轮
-#     for attempt in range(3):
-#         if sb.execute_script(_ALTCHA_SOLVED_JS):
-#             print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
-#             return True
-#
-#         # 策略 1: xdotool 物理点击 iframe 坐标
-#         if coords:
-#             try:
-#                 wi = sb.execute_script(_WININFO_JS)
-#             except Exception:
-#                 wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-#             bar = wi["oh"] - wi["ih"]
-#             ax  = coords["cx"] + wi["sx"]
-#             ay  = coords["cy"] + wi["sy"] + bar
-#             print(f"🖱️  ALTCHA点击复选框  ({ax}, {ay})")
-#             _xdotool_click(ax, ay)
-#
-#         # 策略 2: SeleniumBase 原生点击模态框内 iframe 元素
-#         try:
-#             iframes = sb.find_elements('div.modal.show iframe')
-#             for iframe in iframes:
-#                 try:
-#                     iframe.click()
-#                     print("🖱️  SeleniumBase 点击模态框 iframe")
-#                 except Exception:
-#                     pass
-#         except Exception:
-#             pass
-#
-#         # 策略 3: JS 遍历模态框内所有可点击元素
-#         sb.execute_script("""
-#             (function(){
-#                 var modal = document.querySelector('div.modal.show');
-#                 if (!modal) return;
-#                 // 点击 iframe
-#                 var iframes = modal.querySelectorAll('iframe');
-#                 for (var i = 0; i < iframes.length; i++) {
-#                     iframes[i].click();
-#                     iframes[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
-#                 }
-#                 // 点击含 checkbox 的 label
-#                 var labels = modal.querySelectorAll('label');
-#                 for (var j = 0; j < labels.length; j++) {
-#                     var txt = (labels[j].textContent || '').toLowerCase();
-#                     if (txt.includes('robot') || txt.includes('captcha') || txt.includes('verify'))
-#                         labels[j].click();
-#                 }
-#                 // 点击 checkbox
-#                 var cbs = modal.querySelectorAll('input[type="checkbox"]');
-#                 for (var k = 0; k < cbs.length; k++) {
-#                     if (!cbs[k].disabled) {
-#                         cbs[k].click();
-#                         cbs[k].dispatchEvent(new MouseEvent('click', {bubbles:true}));
-#                     }
-#                 }
-#             })()
-#         """)
-#
-#         # 等待验证结果
-#         for _ in range(6):
-#             time.sleep(1)
-#             if sb.execute_script(_ALTCHA_SOLVED_JS):
-#                 print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
-#                 return True
-#
-#         print(f"  ⚠️ 第 {attempt + 1} 轮未通过，重试...")
-#         # 重新获取坐标（iframe 可能已重新渲染）
-#         try:
-#             new_coords = sb.execute_script(_ALTCHA_EXPAND_JS)
-#             if new_coords:
-#                 coords = new_coords
-#         except Exception:
-#             pass
-#
-#     print("  ❌ ALTCHA 3 轮均失败")
-#     return False
+def _solve_altcha(sb) -> bool:
+    """处理 ALTCHA 人机验证（登录页与续期模态框通用）。
+
+    先检测页面上有无 ALTCHA；没有则直接返回 True（无操作），
+    这样在登录页调用是安全的。存在时尝试点击触发 PoW，等待通过。
+    """
+    print("\n🔐 处理 ALTCHA 人机验证...")
+    time.sleep(2)
+
+    # 先检查是否已自动通过
+    try:
+        if sb.execute_script(_ALTCHA_SOLVED_JS):
+            print("✅ ALTCHA 已自动通过")
+            return True
+    except Exception:
+        pass
+
+    # 检测页面上是否存在 ALTCHA 部件；不存在则无需处理
+    try:
+        has_altcha = sb.execute_script("""
+            (function(){
+                if (document.querySelector('altcha-widget, .altcha, [data-altcha]')) return true;
+                var inputs = document.querySelectorAll('input[type="hidden"]');
+                for (var i = 0; i < inputs.length; i++) {
+                    var n = (inputs[i].name || '').toLowerCase();
+                    if (n.includes('altcha') || n.includes('captcha')) return true;
+                }
+                return false;
+            })()
+        """)
+    except Exception:
+        has_altcha = False
+    if not has_altcha:
+        print("ℹ️ 未检测到 ALTCHA，无需处理")
+        return True
+
+    # 展开并获取坐标（iframe 场景）
+    coords = None
+    try:
+        coords = sb.execute_script(_ALTCHA_EXPAND_JS)
+    except Exception:
+        pass
+    if coords:
+        print(f"  📍 找到验证码 iframe 坐标: ({coords['cx']}, {coords['cy']})")
+
+    # 最多尝试 3 轮
+    for attempt in range(3):
+        try:
+            if sb.execute_script(_ALTCHA_SOLVED_JS):
+                print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
+                return True
+        except Exception:
+            pass
+
+        # 策略 A: 直接点击 altcha-widget 元素本身
+        try:
+            widgets = sb.find_elements('altcha-widget')
+            for w in widgets:
+                try:
+                    w.click()
+                    print("🖱️ SeleniumBase 点击 altcha-widget")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # 策略 B: xdotool 物理点击 iframe 坐标
+        if coords:
+            try:
+                wi = sb.execute_script(_WININFO_JS)
+            except Exception:
+                wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
+            bar = wi["oh"] - wi["ih"]
+            ax = coords["cx"] + wi["sx"]
+            ay = coords["cy"] + wi["sy"] + bar
+            print(f"🖱️  ALTCHA点击复选框  ({ax}, {ay})")
+            _xdotool_click(ax, ay)
+
+        # 策略 C: SeleniumBase 点击页面内 iframe 元素
+        try:
+            iframes = sb.find_elements('iframe')
+            for iframe in iframes:
+                try:
+                    iframe.click()
+                    print("🖱️  SeleniumBase 点击 iframe")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # 策略 D: JS 遍历全文档可点击元素（模态框优先，无模态框则整页）
+        sb.execute_script("""
+            (function(){
+                var root = document.querySelector('div.modal.show') || document;
+                var iframes = root.querySelectorAll('iframe');
+                for (var i = 0; i < iframes.length; i++) {
+                    iframes[i].click();
+                    iframes[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
+                }
+                var labels = root.querySelectorAll('label');
+                for (var j = 0; j < labels.length; j++) {
+                    var txt = (labels[j].textContent || '').toLowerCase();
+                    if (txt.includes('robot') || txt.includes('captcha') || txt.includes('verify'))
+                        labels[j].click();
+                }
+                var cbs = root.querySelectorAll('input[type="checkbox"]');
+                for (var k = 0; k < cbs.length; k++) {
+                    if (!cbs[k].disabled) {
+                        cbs[k].click();
+                        cbs[k].dispatchEvent(new MouseEvent('click', {bubbles:true}));
+                    }
+                }
+            })()
+        """)
+
+        # 等待验证结果
+        for _ in range(6):
+            time.sleep(1)
+            try:
+                if sb.execute_script(_ALTCHA_SOLVED_JS):
+                    print(f"✅ ALTCHA 验证通过（第 {attempt + 1} 轮）")
+                    return True
+            except Exception:
+                pass
+
+        print(f"  ⚠️ 第 {attempt + 1} 轮未通过，重试...")
+        try:
+            new_coords = sb.execute_script(_ALTCHA_EXPAND_JS)
+            if new_coords:
+                coords = new_coords
+        except Exception:
+            pass
+
+    print("  ❌ ALTCHA 3 轮均失败")
+    return False
 
 
 def _submit_renew(sb):
@@ -647,9 +691,9 @@ def renew_server(sb):
     if not _open_renew_modal(sb):
         return
 
-    # altcha_ok = _solve_altcha(sb)
-    # if not altcha_ok:
-    #     print("⚠️ ALTCHA 验证未通过，仍尝试提交 Renew...")
+    altcha_ok = _solve_altcha(sb)
+    if not altcha_ok:
+        print("⚠️ ALTCHA 验证未通过，仍尝试提交 Renew...")
 
     _submit_renew(sb)
     _check_renew_result(sb)
@@ -688,3 +732,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
