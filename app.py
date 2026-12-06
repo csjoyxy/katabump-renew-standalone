@@ -391,7 +391,20 @@ def login(sb) -> bool:
 # ===== 自动续期流程 =====
 
 def _read_alert(sb):
-    """读取页面第一个 Bootstrap alert 的文本，找不到返回空串"""
+    """读取页面所有 Bootstrap alert 的文本并拼接，找不到返回空串
+
+    2026-12-06：KataBump 服务器详情页常驻一条 server-type 静态警告
+    （changing the server type will reset...），只读第一个 alert 会
+    永远读到它、掩盖真正的续期结果。改为读全部 alert 拼起来，
+    调用方按关键字判断时不再被静态警告挡住。
+    """
+    try:
+        els = sb.find_elements("div.alert", timeout=4)
+        texts = [(el.text or "").strip() for el in els]
+        return "\n".join(t for t in texts if t)
+    except Exception:
+        pass
+    # find_elements 不可用时回退到读第一个
     try:
         el = sb.find_element("div.alert", timeout=4)
         return (el.text or "").strip()
