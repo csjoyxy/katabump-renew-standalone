@@ -650,28 +650,111 @@ def _solve_altcha(sb) -> bool:
     return False
 
 
-def _submit_renew(sb):
-    """点击模态框内的 Renew 提交按钮"""
-    print("🖱️  点击模态框中的 Renew 按钮...")
+def _read_expiry(sb):
+    """从服务器详情页文本里提取到期日（YYYY-MM-DD），找不到返回空串。
+
+    2026-12-06 教训：只靠 alert 关键字判断续期成败不可靠——
+    页面常驻一条 server-type 静态警告，成功/失败提示可能根本不出
+    现在 alert 里。到期日才是硬证据：续前续后各读一次，对比才算数。
+    """
     try:
-        submit = sb.find_element('div.modal-footer button.btn.btn-primary', timeout=10)
-        submit.click()
+        txt = sb.get_text("body") or ""
     except Exception:
+        return ""
+    import re
+    # 优先找“到期”附近的日期；找不到则取页面里最晚的未来日期
+    m = re.search(r"到期[^0-9]{0,20}(\d{4}-\d{2}-\d{2})", txt)
+    if m:
+        return m.group(1)
+    dates = re.findall(r"20\d{2}-\d{2}-\d{2}", txt)
+    return dates[-1] if dates else ""
+
+
+def _submit_renew(sb):
+    """点击模态框内的 Renew 提交按钮。
+
+    2026-12-06 修复：原来只按 class 取 modal-footer 里第一个
+    .btn-primary 就点，点错按钮或点到 disabled 按钮都不会报错，
+    但续期根本没提交——三班全是这么失败的。改为按文本找 Renew
+    按钮、确认可用再点，并用 JS 再补点一次；点完等模态框消失。
+    """
+    print("🖱️  点击模态框中的 Renew 按钮...")
+    clicked = False
+    # 按文本找 Renew 提交按钮（模态框内优先）
+    try:
+        btns = sb.find_elements("div.modal.show button")
+        for b in btns:
+            t = (b.text or "").strip().lower()
+            if "renew" in t:
+                try:
+                    if b.is_enabled():
+                        b.click()
+                        print("  ✅ 已点击 Renew 提交按钮（按文本匹配）")
+                        clicked = True
+                        break
+                    else:
+                        print("  ⚠️ Renew 按钮仍是 disabled，等 3 秒再试")
+                        time.sleep(3)
+                        if b.is_enabled():
+                            b.click()
+                            print("  ✅ 已点击 Renew 提交按钮（等待后可用）")
+                            clicked = True
+                            break
+                        else:
+                            print("  ❌ Renew 按钮一直 disabled，放弃点击")
+                except Exception as e:
+                    print(f"  ⚠️ 点击 Renew 按钮异常: {e}")
+    except Exception as e:
+        print(f"  ⚠️ 查找 Renew 按钮异常: {e}")
+
+    # 兜底：JS 在模态框里找 Renew 文本按钮再点一次
+    try:
         sb.execute_script("""
             (function(){
-                var m = document.querySelector('button.btn.btn-primary');
-                if (!m) return;
-                var bs = m.querySelectorAll('button');
-                for (var i = 0; i < bs.length; i++)
-                    if (/renew/i.test(bs[i].textContent)) bs[i].click();
+                var root = document.querySelector('div.modal.show') || document;
+                var bs = root.querySelectorAll('button');
+                for (var i = 0; i < bs.length; i++) {
+                    var t = (bs[i].textContent || '').toLowerCase();
+                    if (t.includes('renew') && !bs[i].disabled) {
+                        bs[i].click();
+                        bs[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
+                    }
+                }
             })()
         """)
-    time.sleep(8)
+    except Exception:
+        pass
+
+    # 等模态框消失（提交成功的标志之一），最多等 15 秒
+    for _ in range(15):
+        time.sleep(1)
+        try:
+            modal = sb.find_elements("div.modal.show")
+            if not modal:
+                print("  ✅ 模态框已关闭")
+                break
+        except Exception:
+            break
+    time.sleep(5)
+    return clicked
 
 
-def _check_renew_result(sb):
-    """读取页面 alert 提示，判断续期结果并推送 TG 通知"""
+def _check_renew_result(sb, expiry_before=""):
+    """判断续期结果并推送通知。
+
+    2026-12-06 改：到期日前后对比是唯一硬证据，优先于 alert 文本。
+    - 到期日往后推了 → 续期成功。
+    - 到期日没变 + 提示含 can't renew → 已续过/未到窗口，静默。
+    - 到期日没变 + 无成功关键字 → 续期未生效，必须明确报出来，
+      不能再发含糊的“续期操作已执行”。
+    """
     print("\n📋 检查续期结果...")
+    expiry_after = _read_expiry(sb)
+    print(f"📅 到期日：续前 {expiry_before or '未知'} → 续后 {expiry_after or '未知'}")
+    if expiry_before and expiry_after and expiry_after > expiry_before:
+        send_notify("✅", "续期成功", f"到期日 {expiry_before} → {expiry_after}")
+        return
+
     alert_text = _read_alert(sb)
     if not alert_text:
         time.sleep(3)
@@ -683,13 +766,16 @@ def _check_renew_result(sb):
         if "can't renew" in low or "unable" in low:
             # 非窗口日：静默退出，不发任何通知（用户 2026-11-20 定）
             print("ℹ️  非窗口日，未到续期时间，静默退出不通知")
-        elif any(kw in low for kw in ( "renewed", "success", "extended")):
+        elif any(kw in low for kw in ("renewed", "success", "extended")):
             send_notify("✅", "续期成功", alert_text)
         else:
-            send_notify("ℹ️", "续期操作已执行", alert_text)
+            # 到期日没变、又无成功关键字：明确报未生效，不要含糊
+            send_notify("❌", "续期未确认",
+                        f"到期日未变（{expiry_before or '未知'}），页面提示：{alert_text}")
     else:
         print("ℹ️ 未检测到明确的提示框，可能续期操作未生效")
-        send_notify("ℹ️", "续期操作已执行", "未检测到明确提示")
+        send_notify("❌", "续期未确认",
+                    f"到期日未变（{expiry_before or '未知'}），未检测到明确提示")
 
 
 def renew_server(sb):
@@ -701,6 +787,10 @@ def renew_server(sb):
     if not _goto_server_detail(sb):
         return
 
+    # 先读当前到期日，作为续期是否生效的硬证据
+    expiry_before = _read_expiry(sb)
+    print(f"📅 当前到期日：{expiry_before or '未知'}")
+
     if not _open_renew_modal(sb):
         return
 
@@ -709,7 +799,7 @@ def renew_server(sb):
         print("⚠️ ALTCHA 验证未通过，仍尝试提交 Renew...")
 
     _submit_renew(sb)
-    _check_renew_result(sb)
+    _check_renew_result(sb, expiry_before)
 
 
 #  脚本执行入口 (可选代理)
