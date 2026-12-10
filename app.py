@@ -707,10 +707,25 @@ def _submit_renew(sb):
     except Exception as e:
         print(f"  ⚠️ 查找 Renew 按钮异常: {e}")
 
-    # 兜底：JS 在模态框里找 Renew 文本按钮再点一次
+    # 诊断：按文本没找到 Renew 按钮时，把模态框内所有按钮 dump 进日志
+    # （2026-12-10 体检：02:09 那班没有任何确认行，疑似根本没找到按钮）
+    if not clicked:
+        try:
+            all_btns = sb.find_elements("div.modal.show button")
+            print(f"  🔍 模态框内按钮共 {len(all_btns)} 个：")
+            for b in all_btns:
+                try:
+                    print(f"    - text={(b.text or '').strip()!r} class={b.get_attribute('class')!r} disabled={not b.is_enabled()}")
+                except Exception:
+                    pass
+        except Exception as e:
+            print(f"  ⚠️ dump 模态框按钮异常: {e}")
+
+    # 兜底：JS 在模态框里找 Renew 文本按钮再点一次（返回点了几个）
     try:
-        sb.execute_script("""
+        js_clicked = sb.execute_script("""
             (function(){
+                var n = 0;
                 var root = document.querySelector('div.modal.show') || document;
                 var bs = root.querySelectorAll('button');
                 for (var i = 0; i < bs.length; i++) {
@@ -718,23 +733,32 @@ def _submit_renew(sb):
                     if (t.includes('renew') && !bs[i].disabled) {
                         bs[i].click();
                         bs[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
+                        n++;
                     }
                 }
+                return n;
             })()
         """)
-    except Exception:
-        pass
+        print(f"  🔍 JS 兜底点了 {js_clicked} 个 Renew 按钮")
+        if js_clicked:
+            clicked = True
+    except Exception as e:
+        print(f"  ⚠️ JS 兜底异常: {e}")
 
     # 等模态框消失（提交成功的标志之一），最多等 15 秒
+    closed = False
     for _ in range(15):
         time.sleep(1)
         try:
             modal = sb.find_elements("div.modal.show")
             if not modal:
                 print("  ✅ 模态框已关闭")
+                closed = True
                 break
         except Exception:
             break
+    if not closed:
+        print("  ⚠️ 15 秒后模态框仍未关闭，提交可能未生效")
     time.sleep(5)
     return clicked
 
