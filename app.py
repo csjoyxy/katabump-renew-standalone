@@ -707,17 +707,41 @@ def _submit_renew(sb):
     except Exception as e:
         print(f"  ⚠️ 查找 Renew 按钮异常: {e}")
 
-    # 诊断：按文本没找到 Renew 按钮时，把模态框内所有按钮 dump 进日志
-    # （2026-12-10 体检：02:09 那班没有任何确认行，疑似根本没找到按钮）
+    # 诊断：按文本没找到 Renew 按钮时，把模态框内所有可点元素 dump 进日志
+    # （2026-12-10 18:37 那班：旧 dump 只印了头行“共 3 个”，每行详情全被
+    #  try/except pass 静默吞掉——Selenium 元素在 ALTCHA 通过后模态框
+    #  重渲染时变 stale，.text/.get_attribute 一读就抛。改走 JS 一次性取，
+    #  不经 Selenium 元素，不会 stale；并把非 button 的提交控件也列出来，
+    #  因为 JS 兜底已证实模态框里没有任何按钮的 textContent 含 renew。）
     if not clicked:
         try:
-            all_btns = sb.find_elements("div.modal.show button")
-            print(f"  🔍 模态框内按钮共 {len(all_btns)} 个：")
-            for b in all_btns:
-                try:
-                    print(f"    - text={(b.text or '').strip()!r} class={b.get_attribute('class')!r} disabled={not b.is_enabled()}")
-                except Exception:
-                    pass
+            info = sb.execute_script("""
+                (function(){
+                    var out = {modalCount: 0, modalInfo: [], buttons: []};
+                    var modals = document.querySelectorAll('div.modal.show');
+                    out.modalCount = modals.length;
+                    for (var m = 0; m < modals.length; m++) {
+                        var md = modals[m];
+                        out.modalInfo.push({cls: md.className || '',
+                                            id: md.id || '',
+                                            role: md.getAttribute('role') || ''});
+                        var els = md.querySelectorAll('button, a, input[type=submit], [role=button]');
+                        for (var i = 0; i < els.length; i++) {
+                            var el = els[i];
+                            out.buttons.push({modal: m,
+                                            tag: el.tagName,
+                                            text: (el.textContent || '').trim().slice(0, 60),
+                                            cls: (el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className || '').toString().slice(0, 80),
+                                            disabled: !!el.disabled,
+                                            visible: !!(el.offsetWidth || el.offsetHeight)});
+                        }
+                    }
+                    return out;
+                })();
+            """)
+            print(f"  🔍 模态框共 {info.get('modalCount')} 个：{info.get('modalInfo')}")
+            for b in info.get("buttons", []):
+                print(f"    - modal={b['modal']} tag={b['tag']} text={b['text']!r} class={b['cls']!r} disabled={b['disabled']} visible={b['visible']}")
         except Exception as e:
             print(f"  ⚠️ dump 模态框按钮异常: {e}")
 
