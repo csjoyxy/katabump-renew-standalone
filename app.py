@@ -683,8 +683,10 @@ def _submit_renew(sb):
     """
     print("🖱️  点击模态框中的 Renew 按钮（轮询等按钮可用，最多 60 秒）...")
     clicked = False
-    deadline = time.time() + 60
+    start = time.time()
+    deadline = start + 60
     last_state = ""
+    stuck_dumped = False
     while time.time() < deadline and not clicked:
         try:
             state = sb.execute_script("""
@@ -753,6 +755,65 @@ def _submit_renew(sb):
                     break
             except Exception as e:
                 print(f"  ⚠️ 点击提交按钮异常: {e}")
+
+        # 2026-12-14 实证：按钮可整整 60 秒卡在 "Verifying... 100%"
+        # disabled 不翻回。卡住 25 秒后 dump 模态框状态；若 ALTCHA
+        # token 已写入 hidden input（服务端仍会校验），只是 UI 没翻回，
+        # 则启用主按钮提交；token 没生成则不硬交，继续轮询。
+        if not clicked and not stuck_dumped and time.time() - start > 25:
+            stuck_dumped = True
+            try:
+                diag = sb.execute_script("""
+                    (function(){
+                        var modal = document.querySelector('div.modal.show');
+                        if (!modal) return {modal:false};
+                        var out = {modal:true, hidden:[], widgets:[], forms:[], buttons:[]};
+                        var hs = modal.querySelectorAll('input[type="hidden"]');
+                        for (var i = 0; i < hs.length; i++)
+                            out.hidden.push({name: hs[i].name || '', len: (hs[i].value || '').length});
+                        var ws = modal.querySelectorAll('altcha-widget, .altcha, [data-altcha]');
+                        for (var j = 0; j < ws.length; j++)
+                            out.widgets.push({tag: ws[j].tagName, cls: (ws[j].className || '').toString(),
+                                              state: ws[j].getAttribute('data-state') || ''});
+                        var fs = modal.querySelectorAll('form');
+                        for (var k = 0; k < fs.length; k++)
+                            out.forms.push({action: fs[k].getAttribute('action') || '',
+                                            method: fs[k].getAttribute('method') || ''});
+                        var bs = modal.querySelectorAll('button');
+                        for (var m = 0; m < bs.length; m++)
+                            out.buttons.push({text: (bs[m].textContent || '').trim(),
+                                              type: bs[m].getAttribute('type') || '',
+                                              cls: (bs[m].className || '').toString(),
+                                              disabled: !!bs[m].disabled});
+                        return out;
+                    })()
+                """)
+                print(f"  🔍 卡住诊断: {diag}")
+                has_token = any(
+                    ("altcha" in h["name"].lower() or "captcha" in h["name"].lower())
+                    and h["len"] > 20
+                    for h in diag.get("hidden", [])
+                )
+                if has_token:
+                    ok = sb.execute_script("""
+                        (function(){
+                            var modal = document.querySelector('div.modal.show');
+                            if (!modal) return false;
+                            var b = modal.querySelector('button.btn-primary');
+                            if (!b) return false;
+                            b.disabled = false;
+                            b.click();
+                            return true;
+                        })()
+                    """)
+                    print(f"  🖱️ ALTCHA token 已生成、UI 卡住，启用主按钮提交: {ok}")
+                    if ok:
+                        clicked = True
+                        break
+                else:
+                    print("  ⚠️ ALTCHA token 未生成，不硬交，继续轮询")
+            except Exception as e:
+                print(f"  ⚠️ 卡住诊断异常: {e}")
         time.sleep(2)
 
     if not clicked:
