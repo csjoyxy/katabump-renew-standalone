@@ -673,101 +673,90 @@ def _read_expiry(sb):
 def _submit_renew(sb):
     """点击模态框内的 Renew 提交按钮。
 
-    2026-12-06 修复：原来只按 class 取 modal-footer 里第一个
-    .btn-primary 就点，点错按钮或点到 disabled 按钮都不会报错，
-    但续期根本没提交——三班全是这么失败的。改为按文本找 Renew
-    按钮、确认可用再点，并用 JS 再补点一次；点完等模态框消失。
+    2026-12-13 根因（04:08 班 dump 实证）：ALTCHA 通过瞬间，模态框
+    主按钮文本还是 "Verifying... 100%" 且 disabled，稍后才翻回
+    Renew 并可用。旧版只在那一刻按文本查一次，查不到就放弃，
+    之后 15 秒只等模态框关闭、从不复查按钮——12-06/12-10 多班
+    全是这么失败的。改为轮询最多 60 秒：等主按钮 enabled 且文本
+    不再含 verifying 时再点（优先文本含 renew 的，其次
+    .btn-primary 且不是 Close）。
     """
-    print("🖱️  点击模态框中的 Renew 按钮...")
+    print("🖱️  点击模态框中的 Renew 按钮（轮询等按钮可用，最多 60 秒）...")
     clicked = False
-    # 按文本找 Renew 提交按钮（模态框内优先）
-    try:
-        btns = sb.find_elements("div.modal.show button")
-        for b in btns:
-            t = (b.text or "").strip().lower()
-            if "renew" in t:
-                try:
-                    if b.is_enabled():
-                        b.click()
-                        print("  ✅ 已点击 Renew 提交按钮（按文本匹配）")
-                        clicked = True
-                        break
-                    else:
-                        print("  ⚠️ Renew 按钮仍是 disabled，等 3 秒再试")
-                        time.sleep(3)
-                        if b.is_enabled():
-                            b.click()
-                            print("  ✅ 已点击 Renew 提交按钮（等待后可用）")
-                            clicked = True
-                            break
-                        else:
-                            print("  ❌ Renew 按钮一直 disabled，放弃点击")
-                except Exception as e:
-                    print(f"  ⚠️ 点击 Renew 按钮异常: {e}")
-    except Exception as e:
-        print(f"  ⚠️ 查找 Renew 按钮异常: {e}")
-
-    # 诊断：按文本没找到 Renew 按钮时，把模态框内所有可点元素 dump 进日志
-    # （2026-12-10 18:37 那班：旧 dump 只印了头行“共 3 个”，每行详情全被
-    #  try/except pass 静默吞掉——Selenium 元素在 ALTCHA 通过后模态框
-    #  重渲染时变 stale，.text/.get_attribute 一读就抛。改走 JS 一次性取，
-    #  不经 Selenium 元素，不会 stale；并把非 button 的提交控件也列出来，
-    #  因为 JS 兜底已证实模态框里没有任何按钮的 textContent 含 renew。）
-    if not clicked:
+    deadline = time.time() + 60
+    last_state = ""
+    while time.time() < deadline and not clicked:
         try:
-            info = sb.execute_script("""
+            state = sb.execute_script("""
                 (function(){
-                    var out = {modalCount: 0, modalInfo: [], buttons: []};
-                    var modals = document.querySelectorAll('div.modal.show');
-                    out.modalCount = modals.length;
-                    for (var m = 0; m < modals.length; m++) {
-                        var md = modals[m];
-                        out.modalInfo.push({cls: md.className || '',
-                                            id: md.id || '',
-                                            role: md.getAttribute('role') || ''});
-                        var els = md.querySelectorAll('button, a, input[type=submit], [role=button]');
-                        for (var i = 0; i < els.length; i++) {
-                            var el = els[i];
-                            out.buttons.push({modal: m,
-                                            tag: el.tagName,
-                                            text: (el.textContent || '').trim().slice(0, 60),
-                                            cls: (el.className && el.className.baseVal !== undefined ? el.className.baseVal : el.className || '').toString().slice(0, 80),
-                                            disabled: !!el.disabled,
-                                            visible: !!(el.offsetWidth || el.offsetHeight)});
-                        }
+                    var modal = document.querySelector('div.modal.show');
+                    if (!modal) return {modal:false};
+                    var bs = modal.querySelectorAll('button');
+                    var out = {modal:true, buttons:[]};
+                    for (var i = 0; i < bs.length; i++) {
+                        out.buttons.push({
+                            idx: i,
+                            text: (bs[i].textContent || '').trim(),
+                            cls: (bs[i].className || '').toString(),
+                            disabled: !!bs[i].disabled,
+                            visible: !!(bs[i].offsetWidth || bs[i].offsetHeight)
+                        });
                     }
                     return out;
-                })();
+                })()
             """)
-            print(f"  🔍 模态框共 {info.get('modalCount')} 个：{info.get('modalInfo')}")
-            for b in info.get("buttons", []):
-                print(f"    - modal={b['modal']} tag={b['tag']} text={b['text']!r} class={b['cls']!r} disabled={b['disabled']} visible={b['visible']}")
         except Exception as e:
-            print(f"  ⚠️ dump 模态框按钮异常: {e}")
+            print(f"  ⚠️ 轮询按钮异常: {e}")
+            time.sleep(2)
+            continue
+        if not state or not state.get("modal"):
+            print("  ✅ 模态框已关闭（可能已提交）")
+            return True
+        btns = state.get("buttons", [])
+        desc = "; ".join(
+            f"{b['text']!r} disabled={b['disabled']}" for b in btns if b["visible"]
+        )
+        if desc != last_state:
+            print(f"  🔍 模态框按钮: {desc}")
+            last_state = desc
+        # 候选：enabled、可见、文本不含 verifying；renew 文本优先，其次 btn-primary
+        cands = [b for b in btns
+                 if b["visible"] and not b["disabled"]
+                 and "verifying" not in b["text"].lower()
+                 and b["text"].strip().lower() not in ("", "close")]
+        target = None
+        for b in cands:
+            if "renew" in b["text"].lower():
+                target = b
+                break
+        if target is None:
+            for b in cands:
+                if "btn-primary" in b["cls"]:
+                    target = b
+                    break
+        if target is not None:
+            try:
+                ok = sb.execute_script(f"""
+                    (function(){{
+                        var modal = document.querySelector('div.modal.show');
+                        if (!modal) return false;
+                        var bs = modal.querySelectorAll('button');
+                        var b = bs[{target['idx']}];
+                        if (!b || b.disabled) return false;
+                        b.click();
+                        return true;
+                    }})()
+                """)
+                if ok:
+                    print(f"  ✅ 已点击提交按钮: {target['text']!r}")
+                    clicked = True
+                    break
+            except Exception as e:
+                print(f"  ⚠️ 点击提交按钮异常: {e}")
+        time.sleep(2)
 
-    # 兜底：JS 在模态框里找 Renew 文本按钮再点一次（返回点了几个）
-    try:
-        js_clicked = sb.execute_script("""
-            (function(){
-                var n = 0;
-                var root = document.querySelector('div.modal.show') || document;
-                var bs = root.querySelectorAll('button');
-                for (var i = 0; i < bs.length; i++) {
-                    var t = (bs[i].textContent || '').toLowerCase();
-                    if (t.includes('renew') && !bs[i].disabled) {
-                        bs[i].click();
-                        bs[i].dispatchEvent(new MouseEvent('click', {bubbles:true}));
-                        n++;
-                    }
-                }
-                return n;
-            })()
-        """)
-        print(f"  🔍 JS 兜底点了 {js_clicked} 个 Renew 按钮")
-        if js_clicked:
-            clicked = True
-    except Exception as e:
-        print(f"  ⚠️ JS 兜底异常: {e}")
+    if not clicked:
+        print("  ❌ 60 秒内没等到可点的 Renew 按钮，放弃提交")
 
     # 等模态框消失（提交成功的标志之一），最多等 15 秒
     closed = False
